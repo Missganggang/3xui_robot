@@ -90,10 +90,10 @@ def wire_migration(tmp_path, monkeypatch, schedule_error=None, final_emit_error=
     monkeypatch.setattr(remote, "_verify_preserved_migration_state", AsyncMock(side_effect=record("preserved")))
     monkeypatch.setattr(remote, "_enable_bbr", AsyncMock(side_effect=record("bbr", {"control": "cubic"})))
     monkeypatch.setattr(remote, "_wait_for_panel", AsyncMock(side_effect=record("https")))
-    monkeypatch.setattr(remote, "_finalize_acme", AsyncMock(side_effect=record("cleanup")))
+    monkeypatch.setattr(remote, "remove_legacy_renewal", AsyncMock(side_effect=record("cleanup")))
     monkeypatch.setattr(remote, "_verify_bbr", AsyncMock(side_effect=record("bbr-recheck")))
     monkeypatch.setattr(remote, "rollback_remote", AsyncMock(side_effect=record("rollback")))
-    monkeypatch.setattr(remote, "_remove_acme_job", AsyncMock(side_effect=record("remove-acme")))
+    monkeypatch.setattr(remote, "_target_certificate", AsyncMock(return_value={"available": False}))
     monkeypatch.setattr(remote, "_restore_bbr", AsyncMock(side_effect=record("restore-bbr")))
     return path, connection, steps, commands, events, emit
 
@@ -138,7 +138,6 @@ def test_unconfirmed_reboot_preserves_successful_migration_without_reconnect_or_
     assert steps[-1] == "reboot"
     remote._connect.assert_awaited_once()
     remote.rollback_remote.assert_not_awaited()
-    remote._remove_acme_job.assert_not_awaited()
     remote._restore_bbr.assert_not_awaited()
 
 
@@ -163,7 +162,7 @@ def test_business_failure_before_reboot_still_restores_snapshot(tmp_path, monkey
                                          remote.RemoteOptions(known_hosts_path=tmp_path / "known_hosts")))
     assert "reboot" not in steps
     remote.rollback_remote.assert_awaited_once()
-    remote._remove_acme_job.assert_awaited_once()
+    remote.remove_legacy_renewal.assert_not_awaited()
     remote._restore_bbr.assert_awaited_once()
 
 

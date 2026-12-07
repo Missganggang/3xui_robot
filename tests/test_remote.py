@@ -271,61 +271,25 @@ def test_generated_bbr_script_is_valid_python_and_keeps_restore_state(monkeypatc
     ("install", "v3.4.2", "panel.example.com"),
     ("migrate", "v3.4.2", "panel.example.com"),
 ])
-def test_certificate_install_binding_expiry_and_renewal_use_domain_directory(tmp_path, monkeypatch, kind, version, domain):
-    commands = []
-    sandbox_root = tmp_path / "root"
-    async def run(conn, command, *args, **kwargs):
-        commands.append(command)
-        if len(commands) == 1:
-            # Run the generated path checks against a local temporary root.
-            exec(shlex.split(command)[2].replace('/root', sandbox_root.as_posix()), {})
-        elif command.startswith('openssl x509 '):
-            return 'notAfter=Jan 01 00:00:00 2027 GMT\n'
-        return ''
-    monkeypatch.setattr(remote, '_run', run)
-    result = asyncio.run(remote._issue_certificate(object(), job(kind=kind, version=version, domain=domain), options(tmp_path)))
-    cert = f'/root/cert/{domain}/fullchain.pem'
-    key = f'/root/cert/{domain}/privkey.pem'
-    assert (sandbox_root / 'cert' / domain).is_dir()
-    issue = commands[1]
-    install = shlex.split(next(line for line in issue.splitlines() if '--install-cert' in line))
-    binding = shlex.split(next(line for line in issue.splitlines() if ' cert -webCert ' in line))
-    assert install[install.index('--key-file') + 1] == key
-    assert install[install.index('--fullchain-file') + 1] == cert
-    assert install[install.index('--reloadcmd') + 1] == 'systemctl try-restart x-ui'
-    assert binding[binding.index('-webCert') + 1] == cert
-    assert binding[binding.index('-webCertKey') + 1] == key
-    home = install[install.index('--home') + 1]
-    cron_code = shlex.split(commands[2])[2]
-    assert f'{home}/acme.sh --cron --home {home}' in cron_code
-    compile(cron_code, 'certificate-renewal', 'exec')
-    assert shlex.split(commands[3])[3] == cert
-    assert result['certificate_file'] == cert and result['private_key_file'] == key
-    assert result['auto_renew'] is True
-    assert result['expires_at'] == 'Jan 01 00:00:00 2027 GMT'
-    assert '/etc/x-ui/cert/' not in '\n'.join(commands)
+def test_certificate_install_binding_expiry_use_domain_directory(tmp_path, monkeypatch, kind, version, domain):
+    monkeypatch.setattr(remote, "_target_certificate", AsyncMock(return_value={
+        "reused": True, "expires_at": "Jan 01 00:00:00 2027 GMT"}))
+    monkeypatch.setattr(remote, "_run", AsyncMock())
+    task = job(kind=kind, version=version, domain=domain)
+    result = asyncio.run(remote._issue_certificate(object(), task, options(tmp_path)))
+    cert = "/root/cert/" + domain + "/fullchain.pem"
+    key = "/root/cert/" + domain + "/privkey.pem"
+    assert shlex.split(remote._run.await_args.args[1]) == [
+        "/usr/local/x-ui/x-ui", "cert", "-webCert", cert, "-webCertKey", key]
+    assert result == {"status": "valid", "expires_at": "Jan 01 00:00:00 2027 GMT", "reused": True,
+                      "auto_renew": False, "certificate_file": cert, "private_key_file": key}
 
 
-@pytest.mark.parametrize('unsafe', ['parent_file', 'domain_file', 'key_directory'])
-def test_certificate_preparation_stops_before_issuance_for_unsafe_paths(tmp_path, monkeypatch, unsafe):
-    sandbox_root = tmp_path / 'root'
-    sandbox_root.mkdir()
-    if unsafe == 'parent_file':
-        (sandbox_root / 'cert').write_text('preserve-me')
-    elif unsafe == 'domain_file':
-        (sandbox_root / 'cert').mkdir()
-        (sandbox_root / 'cert' / 'panel.example.com').write_text('preserve-me')
-    else:
-        (sandbox_root / 'cert' / 'panel.example.com' / 'privkey.pem').mkdir(parents=True)
-    calls = []
-    async def run(conn, command, *args, **kwargs):
-        calls.append(command)
-        exec(shlex.split(command)[2].replace('/root', sandbox_root.as_posix()), {})
-        return ''
-    monkeypatch.setattr(remote, '_run', run)
-    with pytest.raises(RuntimeError, match='Unsafe certificate'):
-        asyncio.run(remote._issue_certificate(object(), job(domain='panel.example.com'), options(tmp_path)))
-    assert len(calls) == 1
+def test_valid_certificate_skips_public_port_80_probe(tmp_path, monkeypatch):
+    _wire_install(monkeypatch)
+    remote._target_certificate.return_value = {"available": True}
+    asyncio.run(remote.run_remote_job(job(), "private-ssh-password", None, AsyncMock(), options(tmp_path)))
+    assert [call.args[2] for call in remote._probe_port.await_args_list] == [443]
 
 
 def _wire_install(monkeypatch, existing=False):
@@ -334,14 +298,14 @@ def _wire_install(monkeypatch, existing=False):
     monkeypatch.setattr(remote, "_check_dns", AsyncMock())
     monkeypatch.setattr(remote, "_run", AsyncMock(return_value=json.dumps({"existing": existing})))
     for name in ("_probe_port", "_install", "_configure", "_configure_restored", "_verify_temporary_installation",
-                 "_verify_preserved_migration_state", "_wait_for_panel", "_verify_bbr", "_finalize_acme"):
+                 "_verify_preserved_migration_state", "_wait_for_panel", "_verify_bbr", "remove_legacy_renewal"):
         monkeypatch.setattr(remote, name, AsyncMock())
     monkeypatch.setattr(remote, "backup_remote", AsyncMock(return_value="/var/backups/3xui-web/task_123"))
     monkeypatch.setattr(remote, "rollback_remote", AsyncMock())
-    monkeypatch.setattr(remote, "_remove_acme_job", AsyncMock())
+    monkeypatch.setattr(remote, "_target_certificate", AsyncMock(return_value={"available": False}))
     monkeypatch.setattr(remote, "_restore_bbr", AsyncMock())
     monkeypatch.setattr(remote, "_enable_bbr", AsyncMock(return_value={"control": "cubic"}))
-    monkeypatch.setattr(remote, "_issue_certificate", AsyncMock(return_value={"status": "valid", "auto_renew": True}))
+    monkeypatch.setattr(remote, "_issue_certificate", AsyncMock(return_value={"status": "valid", "auto_renew": False}))
     return connection
 
 
@@ -373,7 +337,7 @@ def test_certificate_failure_restores_snapshot_without_publishing_secrets(tmp_pa
     emit = AsyncMock()
     with pytest.raises(remote.RemoteJobError, match="SSL"):
         asyncio.run(remote.run_remote_job(job(), "hidden", None, emit, options(tmp_path)))
-    remote._remove_acme_job.assert_awaited_once()
+    remote.remove_legacy_renewal.assert_not_awaited()
     remote.rollback_remote.assert_awaited_once_with(connection, "/var/backups/3xui-web/task_123")
     remote._wait_for_panel.assert_not_awaited()
     assert all("hidden" not in str(args) for args in emit.call_args_list)
@@ -382,7 +346,6 @@ def test_certificate_failure_restores_snapshot_without_publishing_secrets(tmp_pa
 def test_auxiliary_cleanup_failure_cannot_skip_database_rollback(tmp_path, monkeypatch):
     connection = _wire_install(monkeypatch)
     remote._wait_for_panel.side_effect = remote.RemoteJobError("面板登录失败。")
-    remote._remove_acme_job.side_effect = OSError("cron permission denied")
     remote._restore_bbr.side_effect = OSError("sysctl unsupported")
     with pytest.raises(remote.RemoteJobError, match="原面板已恢复"):
         asyncio.run(remote.run_remote_job(job(), "hidden", None, AsyncMock(), options(tmp_path)))

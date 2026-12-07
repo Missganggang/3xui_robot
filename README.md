@@ -15,7 +15,7 @@
 - 新装面板端口默认随机，可选自定义端口。迁移使用随机或自定义临时安装端口，最终恢复旧数据库中的端口和入口路径。
 - 检查 Ubuntu / Debian、root、默认 systemd + SQLite 安装环境，拒绝内网、回环和云元数据目标。
 - 自动记录 SSH 主机公钥；指纹变化时自动更新对应 IP 与 SSH 端口的记录并继续，日志保留旧、新 SHA-256 指纹，无需手动确认。
-- 域名 A / AAAA、端口、HTTPS、服务与 BBR 检查，自动申请和续期面板证书。系统 DNS 与目标不符时，使用 AliDNS、DNSPod 两家 DoH 核对完整 A / AAAA 结果。
+- 检查域名 A / AAAA、端口、HTTPS、服务与 BBR。新装和迁移时复用有效面板证书，或通过 Let's Encrypt 签发一次。面板证书到期前需手动更新。系统 DNS 与目标不符时，使用 AliDNS、DNSPod 两家 DoH 核对完整 A / AAAA 结果。
 - SQLite 文件完整性与源版本校验、安装前备份、上传哈希校验及原子替换；失败尝试恢复，任务中断后明确标记。
 - 后台任务、阶段日志、排队信息、失败重试和同服务器互斥；SSH 密码临时加密保存，任务结束后清除。
 
@@ -96,7 +96,7 @@ VERSION=v3.4.2 && bash <(curl -Ls "https://raw.githubusercontent.com/mhsanaei/3x
 
 执行器让目标服务器下载固定标签的官方脚本，限制大小和超时，再检查固定 SHA-256。无人值守适配跳过安装后的交互配置并阻止配置前启动面板；脚本内容或结构不匹配时停止执行。
 
-首版仅支持默认 `/etc/x-ui/x-ui.db`、同版本迁移，不支持 PostgreSQL、自定义数据库目录、跨版本升级/降级、通配符或 DNS-01 证书。面板证书与自动续期统一使用 `/root/cert/<域名>/fullchain.pem`、`privkey.pem`。迁移在重启前完成 HTTPS、服务与数据库检查，返回原端口和原路径组成的最终地址，再安排整机重启；不等待重启回连，也不将“已安排”表述为“重启后验收通过”。客户准备、迁移外部依赖与重试规则见 [使用说明](docs/USAGE.md)。
+首版仅支持默认 `/etc/x-ui/x-ui.db`、同版本迁移，不支持 PostgreSQL、自定义数据库目录、跨版本升级/降级、通配符或 DNS-01 证书。两版面板均绑定 `/root/cert/<域名>/fullchain.pem` 和 `privkey.pem`。迁移在重启前完成 HTTPS、服务与数据库检查，返回原端口和原路径组成的最终地址，再安排整机重启；不等待重启回连，也不将“已安排”表述为“重启后验收通过”。客户准备、迁移外部依赖与重试规则见 [使用说明](docs/USAGE.md)。
 
 源码参考：[v2.9.4 安装脚本](https://github.com/mhsanaei/3x-ui/blob/v2.9.4/install.sh)、[v3.4.2 安装脚本](https://github.com/mhsanaei/3x-ui/blob/v3.4.2/install.sh)、[v3.4.2 数据库迁移](https://github.com/mhsanaei/3x-ui/blob/v3.4.2/internal/database/db.go)。
 

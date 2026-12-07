@@ -27,8 +27,10 @@ from typing import Awaitable, Callable
 import asyncssh
 import httpx
 
+from .legacy_certificate import remove_legacy_renewal
 from .migration import backup_remote, import_remote_database, normalize_panel_path, rollback_remote
 from .public_dns import resolve_public_dns
+from .target_certificate import failure_message
 
 
 class RemoteJobError(RuntimeError):
@@ -285,12 +287,16 @@ if exists:
                     raise SystemExit('Custom service environment file unsupported')
     if 'XUI_DB_FOLDER' in data or 'XUI_DB_TYPE=postgres' in data or 'XUI_DB_DSN' in data:
         raise SystemExit('Only default SQLite installation supported')
-managed_job = None
+managed_job = managed_domain = None
 metadata = pathlib.Path('/etc/x-ui/web-automation.json')
-if metadata.is_file() and metadata.stat().st_size < 4096:
-    try: managed_job = json.loads(metadata.read_text()).get('job_id')
+if not metadata.is_symlink() and metadata.is_file() and metadata.stat().st_size < 4096:
+    try:
+        previous = json.loads(metadata.read_text())
+        if isinstance(previous, dict):
+            managed_job, managed_domain = previous.get('job_id'), previous.get('domain')
     except (ValueError, OSError): pass
-print(json.dumps({'existing': exists, 'os': release['ID'], 'arch': arch, 'managed_job': managed_job}))
+print(json.dumps({'existing': exists, 'os': release['ID'], 'arch': arch,
+                  'managed_job': managed_job, 'managed_domain': managed_domain}))
 '''
 
 
@@ -347,7 +353,8 @@ def _prepare_installer(source: bytes, version: str) -> tuple[bytes, str]:
     if text.count(marker) != 1:
         raise RemoteJobError("安装脚本结构发生变化，无法安全使用无人值守安装。")
     # Both tags configure panel options interactively here. We retain the
-    # official installation and replace only this one call with noninteractive
+    # official installation, skipping its interactive SSL menu (which defaults
+    # to issuing an IP certificate). Replace that call with noninteractive
     # database initialization, then apply target settings ourselves.
     text = text.replace(marker, '    "${xui_folder}/x-ui" migrate\n')
     start_marker = "            systemctl start x-ui\n"
@@ -563,50 +570,37 @@ finally: db.close()
     return {key: actual[key] for key in ("inbounds", "clients")}
 
 
+async def _target_certificate(conn, job: dict, mode: str, timeout: int) -> dict:
+    code = Path(__file__).with_name("target_certificate.py").read_text(encoding="utf-8")
+    command = _python(code) + " " + shlex.join([mode, job["domain"], job["server_ip"]])
+    reply = await _run(conn, command, timeout=timeout, message="目标服务器证书检查或签发超时，或 SSH 连接已中断。")
+    try:
+        data = json.loads(reply)
+    except ValueError as exc:
+        raise RemoteJobError("目标服务器未返回可识别的证书状态。") from exc
+    if not isinstance(data, dict):
+        raise RemoteJobError("目标服务器未返回可识别的证书状态。")
+    if "error" in data:
+        error = data["error"]
+        if isinstance(error, list) and 1 <= len(error) <= 3 and all(x is None or isinstance(x, str) for x in error):
+            raise RemoteJobError(failure_message(*error))
+        raise RemoteJobError("目标服务器未返回可识别的证书错误。")
+    if mode == "check" and type(data.get("available")) is bool:
+        return data
+    if mode == "install" and type(data.get("reused")) is bool and isinstance(data.get("expires_at"), str):
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", data["expires_at"]):
+            return data
+    raise RemoteJobError("目标服务器未返回可识别的证书状态。")
+
+
 async def _issue_certificate(conn, job: dict, options: RemoteOptions) -> dict:
-    home = "/root/.3xui-web-acme/" + job["id"]
-    source_dir = "/root/.3xui-web-tasks/" + job["id"] + "/acme-source"
-    cert_dir = "/root/cert/" + job["domain"]
-    certificate_file, private_key_file = cert_dir + "/fullchain.pem", cert_dir + "/privkey.pem"
-    cron = "/etc/cron.d/3xui-web-" + job["id"]
-    qhome, qcert, qsource = shlex.quote(home), shlex.quote(cert_dir), shlex.quote(source_dir)
-    prepare = f'''
-from pathlib import Path
-for directory in (Path('/root'), Path('/root/cert'), Path({cert_dir!r})):
-    if directory.is_symlink() or directory.exists() and not directory.is_dir():
-        raise RuntimeError('Unsafe certificate directory')
-    directory.mkdir(mode=0o700, exist_ok=True)
-for name in ('fullchain.pem', 'privkey.pem'):
-    target = Path({cert_dir!r}) / name
-    if target.is_symlink() or target.exists() and not target.is_file():
-        raise RuntimeError('Unsafe certificate file')
-Path({cert_dir!r}).chmod(0o700)
-'''
-    await _run(conn, _python(prepare), message="无法安全准备证书目录，请检查 /root/cert 下的目录及证书文件。")
-    listener = " --listen-v6" if ":" in job["server_ip"] else ""
-    command = f'''set -e
-umask 077
-mkdir -p {qhome} {qcert} {qsource}
-curl -fsSL --connect-timeout 15 --max-time 120 https://raw.githubusercontent.com/acmesh-official/acme.sh/master/acme.sh -o {qsource}/acme.sh
-cd {qsource}
-sh ./acme.sh --install --home {qhome} --nocron --noprofile
-{qhome}/acme.sh --home {qhome} --set-default-ca --server letsencrypt
-{qhome}/acme.sh --home {qhome} --issue --server letsencrypt --standalone --httpport 80 --keylength ec-256 -d {shlex.quote(job['domain'])}{listener}
-{qhome}/acme.sh --home {qhome} --install-cert --ecc -d {shlex.quote(job['domain'])} --key-file {qcert}/privkey.pem --fullchain-file {qcert}/fullchain.pem --reloadcmd 'systemctl try-restart x-ui'
-chmod 600 {qcert}/privkey.pem
-/usr/local/x-ui/x-ui cert -webCert {qcert}/fullchain.pem -webCertKey {qcert}/privkey.pem
-'''
-    await _run(conn, command, options.command_timeout, "SSL 证书申请失败，请检查 DNS、80 端口及证书机构频率限制。")
-    # Our dedicated ACME homes do not change any existing customer acme.sh job.
-    cron_text = "SHELL=/bin/sh\nPATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
-    cron_text += f"{secrets.randbelow(60)} 3 * * * root {home}/acme.sh --cron --home {home} >/dev/null 2>&1\n"
-    await _run(conn, _python(
-        "from pathlib import Path\n"
-        f"p=Path({cron!r}); p.write_text({cron_text!r}); p.chmod(0o600)\n"
-    ) + " && systemctl enable --now cron", message="无法设置 SSL 证书自动续期任务。")
-    expiry = (await _run(conn, "openssl x509 -in " + qcert + "/fullchain.pem -noout -enddate")).strip().removeprefix("notAfter=")
-    return {"status": "valid", "expires_at": expiry, "auto_renew": True,
-            "certificate_file": certificate_file, "private_key_file": private_key_file}
+    deployment = await _target_certificate(conn, job, "install", options.command_timeout)
+    cert = "/root/cert/" + job["domain"] + "/fullchain.pem"
+    key = "/root/cert/" + job["domain"] + "/privkey.pem"
+    await _run(conn, shlex.join(["/usr/local/x-ui/x-ui", "cert", "-webCert", cert, "-webCertKey", key]),
+               message="证书已通过校验，但 3x-ui 设置面板证书路径失败。")
+    return {"status": "valid", "expires_at": deployment["expires_at"], "reused": deployment["reused"],
+            "auto_renew": False, "certificate_file": cert, "private_key_file": key}
 
 
 async def _enable_bbr(conn) -> dict:
@@ -765,23 +759,6 @@ async def _schedule_final_reboot(conn, job: dict) -> None:
     )
 
 
-async def _remove_acme_job(conn, job: dict) -> None:
-    # Only task-owned paths are removed. Existing customer acme.sh is untouched.
-    command = "rm -f -- " + shlex.quote("/etc/cron.d/3xui-web-" + job["id"])
-    command += " && rm -rf -- " + shlex.quote("/root/.3xui-web-acme/" + job["id"])
-    await _run(conn, command)
-
-
-async def _finalize_acme(conn, job: dict, previous_id: str | None) -> None:
-    metadata = json.dumps({"job_id": job["id"], "domain": job["domain"]})
-    code = "from pathlib import Path\n"
-    code += "p=Path('/etc/x-ui/web-automation.json')\n"
-    code += f"p.write_text({metadata!r}); p.chmod(0o600)\n"
-    await _run(conn, _python(code))
-    if isinstance(previous_id, str) and _JOB.fullmatch(previous_id) and previous_id != job["id"]:
-        await _remove_acme_job(conn, {"id": previous_id})
-
-
 async def run_remote_job(
     job: dict, ssh_password: str, upload_path: Path | None,
     emit: Callable[[str, str], Awaitable[None]], options: RemoteOptions,
@@ -803,7 +780,6 @@ async def run_remote_job(
     conn = await _connect(job, ssh_password, options, emit)
     backup_path = None
     bbr_state = None
-    acme_started = False
     migration_counts = None
     warnings = []
     try:
@@ -814,9 +790,14 @@ async def run_remote_job(
         if preflight["existing"] and not job.get("overwrite_existing"):
             raise RemoteJobError("目标服务器已有面板或数据库，需明确勾选允许覆盖并备份后再提交。")
         await emit("preflight", "服务器环境检查已通过。")
-        await emit("ports", "正在检测公网 80 端口是否可用于 SSL 证书验证。")
-        await _probe_port(conn, job, 80)
-        await emit("ports", "公网 80 端口检查已通过。")
+        await emit("certificate", "正在检查目标服务器是否已有当前域名的有效证书及匹配私钥。")
+        existing_cert = await _target_certificate(conn, job, "check", 90)
+        if existing_cert["available"]:
+            await emit("certificate", "已有域名证书通过信任链、有效期及私钥检查，可以复用。")
+        else:
+            await emit("ports", "正在检测公网 80 端口是否可用于 SSL 证书验证。")
+            await _probe_port(conn, job, 80)
+            await emit("ports", "公网 80 端口检查已通过。")
         await emit("backup", "正在停止面板并保存可回滚备份。")
         backup_path = await backup_remote(conn, job["id"], cert_domain=job["domain"])
         await emit("backup", f"备份已完成：{backup_path}")
@@ -849,10 +830,10 @@ async def run_remote_job(
             await emit("configure", "正在设置域名、面板入口及指定的面板账号。")
             await _configure(conn, final_job)
             await emit("configure", "域名、面板入口与账号设置已完成。")
-        await emit("certificate", "正在申请 SSL 证书并设置自动续期。")
-        acme_started = True
+        await emit("certificate", "正在为面板安装域名证书；需要签发时将使用 Let's Encrypt HTTP-01 验证。")
         certificate = await _issue_certificate(conn, final_job, options)
-        await emit("certificate", f"SSL 证书已保存到 /root/cert/{job['domain']}/，面板绑定及自动续期设置已完成。")
+        action = "已复用现有证书" if certificate.get("reused") else "新证书已签发"
+        await emit("certificate", f"{action}并已绑定面板，证书位于 /root/cert/{job['domain']}/。到期前须手动续期。")
         if preserved_state is not None:
             await _verify_preserved_migration_state(conn, final_job, preserved_state)
             await emit("verify", "原账号、二次验证、面板端口、入口路径与全部入站端口保留检查已通过。")
@@ -865,14 +846,15 @@ async def run_remote_job(
         await emit("verify", "正在验证最终 HTTPS 证书与访问地址。" if preserved_state is not None else "正在验证 HTTPS 证书、访问地址和账号登录。")
         await _wait_for_panel(final_job)
         await emit("verify", "最终 HTTPS 证书与访问地址检查已通过；原账号和二次验证由客户自行登录。" if preserved_state is not None else "HTTPS 证书、访问地址及面板账号登录检查已通过。")
-        await emit("cleanup", "正在确认本次自动续期配置并清理旧自动化证书任务。")
+        await emit("cleanup", "正在核对本域名以前由控制台创建的续期任务。")
         try:
-            await _finalize_acme(conn, final_job, preflight.get("managed_job"))
+            removed = await remove_legacy_renewal(conn, job["domain"], preflight.get("managed_job"),
+                                                  preflight.get("managed_domain"))
         except RemoteJobError:
-            warnings.append("新证书续期已设置，但旧自动化证书任务清理失败，请管理员核对重复续期任务。")
-            await emit("cleanup", "面板交付检查已通过；旧证书任务清理未完成，已记录提醒。")
+            warnings.append("旧版控制台续期任务清理失败，请管理员核对服务器上的原任务。")
+            await emit("cleanup", warnings[-1])
         else:
-            await emit("cleanup", "自动续期配置确认与旧任务清理已完成。")
+            await emit("cleanup", "已移除本域名的旧版控制台续期任务。" if removed else "旧版续期任务核对已完成。")
         port_part = "" if final_job["panel_port"] == 443 else f":{final_job['panel_port']}"
         url = f"https://{final_job['domain']}{port_part}{final_job['panel_path']}"
         if preserved_state is not None:
@@ -924,12 +906,6 @@ async def run_remote_job(
             except Exception:
                 cleanup_failed = True
             else:
-                if acme_started:
-                    try:
-                        await _remove_acme_job(conn, job)
-                    except Exception:
-                        cleanup_failed = True
-                        await emit("rollback", "本次证书任务清理未完成，继续恢复原面板快照。")
                 if bbr_state is not None:
                     try:
                         await _restore_bbr(conn, bbr_state)
@@ -946,7 +922,7 @@ async def run_remote_job(
                 await emit("rollback", "自动回滚未完成；请管理员使用服务器备份目录恢复。")
                 raise RemoteJobError(f"{failure_reason} 自动回滚未完成，备份目录：{backup_path}") from exc
             if cleanup_failed:
-                raise RemoteJobError(f"{failure_reason} 原面板已恢复，但证书或系统参数清理未完成；备份目录：{backup_path}") from exc
+                raise RemoteJobError(f"{failure_reason} 原面板已恢复，但系统参数恢复未完成；备份目录：{backup_path}") from exc
         if isinstance(exc, RemoteJobError):
             raise
         raise RemoteJobError("远程任务执行失败，已停止；请查看任务阶段和备份状态。") from exc

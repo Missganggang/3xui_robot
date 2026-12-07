@@ -81,7 +81,15 @@
           </section>
           <div class="dns-workspace">
             <section class="panel dns-zones-panel"><div class="panel-heading"><div><h2>域名列表 <span id="cf-zone-count" class="dns-count">0</span></h2><p>选择域名查看解析记录。</p></div></div><div class="dns-zone-search"><label class="visually-hidden" for="cf-zone-search">搜索域名</label><input id="cf-zone-search" type="search" placeholder="搜索域名…" autocomplete="off"></div><div id="cf-zones" class="dns-zone-list"><div class="dns-empty"><span>◎</span><p>保存连接配置后读取域名。</p></div></div></section>
-            <section class="panel dns-records-panel"><div class="panel-heading dns-records-heading"><div><h2 id="cf-zone-title">选择一个域名</h2><p id="cf-records-summary">解析记录会显示在这里。</p></div><button id="cf-add-record" class="button primary compact" type="button" disabled>＋ 添加记录</button></div><div class="dns-record-toolbar"><div class="dns-zone-note"><span class="dns-cloud gray" aria-hidden="true">☁</span><span>新记录默认仅 DNS（灰云）</span></div><button id="cf-records-refresh" class="text-button" type="button" disabled>刷新记录</button></div><div id="cf-record-limit" class="notice warning dns-record-limit" role="status" hidden></div><div id="cf-records-error" class="notice error dns-records-error" role="alert" hidden></div><div id="cf-records" class="dns-record-table-wrap"><div class="dns-empty"><span>≡</span><p>请选择左侧有权限的域名。</p></div></div></section>
+            <section class="panel dns-records-panel">
+              <div class="panel-heading dns-records-heading"><div><h2 id="cf-zone-title">选择一个域名</h2><p id="cf-records-summary" aria-live="polite">解析记录会显示在这里。</p></div><button id="cf-add-record" class="button primary compact" type="button" disabled>＋ 添加记录</button></div>
+              <div class="dns-record-toolbar">
+                <div class="dns-record-search"><label class="visually-hidden" for="cf-record-search">按名称或内容搜索记录</label><input id="cf-record-search" type="search" placeholder="按名称或内容搜索记录…" autocomplete="off" aria-controls="cf-records" disabled></div>
+                <div class="dns-zone-note"><span class="dns-cloud gray" aria-hidden="true">☁</span><span>新记录默认仅 DNS（灰云）</span></div>
+                <button id="cf-records-refresh" class="text-button" type="button" disabled>刷新记录</button>
+              </div>
+              <div id="cf-record-limit" class="notice warning dns-record-limit" role="status" hidden></div><div id="cf-records-error" class="notice error dns-records-error" role="alert" hidden></div><div id="cf-records" class="dns-record-table-wrap"><div class="dns-empty"><span>≡</span><p>请选择左侧有权限的域名。</p></div></div>
+            </section>
           </div>
           <div class="overview-note"><span>ⓘ</span><p>此处修改会直接同步到 Cloudflare。部署所用面板域名应使用仅 DNS（灰云），并将所有 A / AAAA 记录指向本次服务器 IP。</p></div>
         </section>

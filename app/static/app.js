@@ -321,6 +321,11 @@
     const entries = [[result.certificate ?? result.ssl ?? result.certificate_status, 'SSL'], [result.bbr ?? result.bbr_enabled ?? result.bbr_status, 'BBR']];
     entries.forEach(([value, kind]) => { const check = checkDescription(value, kind); const pill = node('span', `check-pill ${check.className}`, check.text); if (value && typeof value === 'object' && value.expires_at) pill.title = `到期时间：${dateTime(value.expires_at)}`; checks.append(pill); });
     const metadata = $('#result-meta'); metadata.replaceChildren();
+    if (result.certificate?.auto_renew === false && result.certificate.expires_at) {
+      const expiry = node('div', 'result-delivery-settings');
+      expiry.append(node('span', '', 'SSL 证书到期时间（请提前手动续签）'), node('time', '', dateTime(result.certificate.expires_at)));
+      metadata.append(expiry);
+    }
     if (scheduledReboot) {
       const verification = node('div', `notice ${result.reboot_scheduled ? 'info' : 'warning'}`, `HTTPS、服务与数据库检查在安排重启前完成，未等待服务器重启后恢复。${preserved ? '请使用原账号、原密码及原验证器登录。' : ''}`);
       verification.style.marginTop = '16px'; verification.style.marginBottom = '0'; metadata.append(verification);
@@ -544,14 +549,14 @@
     const target = $('#cf-status'); target.className = `badge ${tone}`; target.textContent = label;
   }
   function resetCloudflare() {
-    cf.configSequence += 1; cf.recordSequence += 1;
-    cf.configuration = null; cf.zones = []; cf.records = []; cf.zone = null; cf.recordLimit = 100; cf.recordSaving = false;
+    cf.configSequence += 1; clearCFRecordSelection();
+    cf.configuration = null; cf.zones = []; cf.recordLimit = 100; cf.recordSaving = false;
     domainAccess.saving = false; closeDomainAccess(true); closeDNSEditor(true); $('#cf-config-form').reset(); setBusy($('#cf-config-form'), false); $('#cf-zone-search').value = '';
     $('#cf-zones').replaceChildren(); $('#cf-records').replaceChildren();
     $('#cloudflare-nav').hidden = true; $('#cloudflare-view').hidden = true; $('#cf-admin-config').hidden = true;
     ['#cf-page-error', '#cf-config-error', '#cf-records-error'].forEach(selector => showError(selector, ''));
-    setText('#cf-zone-count', '0'); setText('#cf-zone-title', '选择一个域名'); setText('#cf-records-summary', '解析记录会显示在这里。');
-    setText('#dns-editor-zone', ''); setText('#dns-name-suffix', ''); setText('#dns-name-preview', ''); $('#dns-readonly-values').replaceChildren(); setRecordControls(false);
+    setText('#cf-zone-count', '0');
+    setText('#dns-editor-zone', ''); setText('#dns-name-suffix', ''); setText('#dns-name-preview', ''); $('#dns-readonly-values').replaceChildren();
   }
   function renderCFConfiguration(configuration) {
     cf.configuration = configuration;
@@ -584,15 +589,23 @@
   }
   function setRecordControls(available) {
     const atLimit = available && cf.records.length >= cf.recordLimit;
+    $('#cf-record-search').disabled = !available;
     $('#cf-add-record').disabled = !available || atLimit; $('#cf-records-refresh').disabled = !available;
     $('#cf-add-record').title = atLimit ? `已达到每个域名 ${cf.recordLimit} 条记录上限，请先删除不需要的记录。` : '';
     const message = $('#cf-record-limit'); message.hidden = !atLimit;
     message.textContent = atLimit ? `已达到每个域名 ${cf.recordLimit} 条记录上限，暂时不能新增。已有记录仍可编辑或删除。` : '';
   }
+  function clearCFRecordSelection() {
+    cf.recordSequence += 1; cf.zone = null; cf.records = [];
+    $('#cf-record-search').value = ''; setRecordControls(false);
+    setText('#cf-zone-title', '选择一个域名'); setText('#cf-records-summary', '解析记录会显示在这里。');
+  }
   async function loadCloudflare() {
     if (!state.user) return;
     const session = state.session; const sequence = ++cf.configSequence;
-    cf.recordSequence += 1;
+    cf.recordSequence += 1; cf.records = [];
+    dnsEmpty($('#cf-records'), '正在读取可用域名…', '', true);
+    setText('#cf-records-summary', '正在读取可用域名…');
     cfStatus('读取配置…', 'running'); $('#cf-refresh').disabled = true; setRecordControls(false); showError('#cf-config-error', ''); showError('#cf-page-error', ''); showError('#cf-records-error', '');
     try {
       if (state.user.role === 'admin') {
@@ -600,8 +613,7 @@
         if (session !== state.session || sequence !== cf.configSequence) return;
         renderCFConfiguration(data);
         if (!data.configured) {
-          cf.zones = []; cf.records = []; cf.zone = null;
-          setText('#cf-zone-count', '0'); setRecordControls(false);
+          cf.zones = []; clearCFRecordSelection(); setText('#cf-zone-count', '0');
           dnsEmpty($('#cf-zones'), '等待连接 Cloudflare', '保存账号配置后读取域名。');
           dnsEmpty($('#cf-records'), '尚未选择域名', '请先填写账号配置并保存验证。');
           return;
@@ -611,7 +623,7 @@
     } catch (error) {
       if (session !== state.session || sequence !== cf.configSequence) return;
       cfStatus('连接失败', 'failed'); showError('#cf-page-error', error.message);
-      cf.zones = []; cf.records = []; cf.zone = null; renderCFZones();
+      cf.zones = []; clearCFRecordSelection(); renderCFZones();
       dnsEmpty($('#cf-records'), '暂时无法加载域名', '请刷新重试，或联系管理员检查域名授权与连接配置。');
     } finally { if (session === state.session && sequence === cf.configSequence) $('#cf-refresh').disabled = false; }
   }
@@ -624,7 +636,7 @@
     const selected = cf.zones.find(zone => zone.id === cf.zone?.id) || cf.zones[0];
     renderCFZones();
     if (selected) await loadCFRecords(selected);
-    else { cf.zone = null; cf.records = []; cf.recordSequence += 1; setRecordControls(false); setText('#cf-zone-title', '选择一个域名'); setText('#cf-records-summary', '解析记录会显示在这里。'); dnsEmpty($('#cf-records'), state.user?.role === 'admin' ? '没有可管理的域名' : '尚未分配域名', state.user?.role === 'admin' ? '检查 Cloudflare 账号及 Token 的域名读取权限。' : '你的账号暂未获得域名权限，请联系管理员分配。'); }
+    else { clearCFRecordSelection(); dnsEmpty($('#cf-records'), state.user?.role === 'admin' ? '没有可管理的域名' : '尚未分配域名', state.user?.role === 'admin' ? '检查 Cloudflare 账号及 Token 的域名读取权限。' : '你的账号暂未获得域名权限，请联系管理员分配。'); }
   }
   async function saveCFConfiguration(event) {
     event.preventDefault(); if (state.user?.role !== 'admin') return;
@@ -633,14 +645,14 @@
     const token = $('#cf-api-token').value.trim(); if (token) body.api_token = token;
     if (!body.api_token && cf.configuration?.configured !== true) { showError('#cf-config-error', '首次配置需要填写 API Token。'); return; }
     setBusy(form, true, '正在保存并验证…'); cfStatus('正在验证…', 'running'); showError('#cf-config-error', '');
-    closeDNSEditor(); cf.zone = null; cf.records = []; cf.recordSequence += 1; setRecordControls(false);
+    closeDNSEditor(); clearCFRecordSelection();
     dnsEmpty($('#cf-records'), '正在验证账号配置…', '', true);
     try {
       const data = await api('/api/admin/cloudflare', {method: 'PUT', body});
       if (session !== state.session || sequence !== cf.configSequence) return;
       if (!data.configuration) throw new Error('服务未返回配置结果，请刷新状态确认。');
       $('#cf-api-token').value = ''; renderCFConfiguration(data.configuration); cfStatus('已连接', 'success');
-      cf.zone = null; cf.records = []; cf.recordSequence += 1;
+      clearCFRecordSelection();
       toast('Cloudflare 配置已保存并验证'); await loadCFZones(session, sequence);
     } catch (error) {
       if (session !== state.session || sequence !== cf.configSequence) return;
@@ -651,6 +663,7 @@
   async function loadCFRecords(zone = cf.zone) {
     if (!state.user || !zone) return;
     const session = state.session; const sequence = ++cf.recordSequence;
+    if (zone.id !== cf.zone?.id) $('#cf-record-search').value = '';
     cf.zone = zone; cf.records = []; setRecordControls(false); renderCFZones();
     setText('#cf-zone-title', zone.name); setText('#cf-records-summary', '正在读取 DNS 记录…'); showError('#cf-records-error', '');
     dnsEmpty($('#cf-records'), '正在读取解析记录…', '', true);
@@ -659,7 +672,7 @@
       if (session !== state.session || sequence !== cf.recordSequence) return;
       cf.zone = {...zone, ...(data.zone || {})}; cf.records = Array.isArray(data.records) ? data.records : [];
       cf.recordLimit = Number.isInteger(data.record_limit) && data.record_limit > 0 ? data.record_limit : 100;
-      setText('#cf-zone-title', cf.zone.name); setText('#cf-records-summary', `${cf.records.length}/${cf.recordLimit} 条记录 · 修改直接同步到 Cloudflare`);
+      setText('#cf-zone-title', cf.zone.name);
       renderCFRecords(); setRecordControls(true);
     } catch (error) {
       if (session !== state.session || sequence !== cf.recordSequence) return;
@@ -670,11 +683,18 @@
   }
   function renderCFRecords() {
     const target = $('#cf-records'); target.replaceChildren();
+    const search = $('#cf-record-search').value.trim().toLowerCase();
+    const records = search ? cf.records.filter(record =>
+      record.name.toLowerCase().includes(search) || record.content.toLowerCase().includes(search)
+    ) : cf.records;
+    const quota = `${cf.records.length}/${cf.recordLimit} 条记录`;
+    setText('#cf-records-summary', search ? `匹配 ${records.length} 条 · ${quota}` : `${quota} · 修改直接同步到 Cloudflare`);
     if (!cf.records.length) { dnsEmpty(target, '还没有解析记录', '点击“添加记录”创建第一条 DNS 记录。'); return; }
+    if (!records.length) { dnsEmpty(target, '没有匹配的记录', '更换关键词，或清空搜索框查看全部记录。'); return; }
     const table = node('table', 'dns-table'); const head = node('thead'); const heading = node('tr');
     ['类型', '名称', '内容', 'TTL', '代理状态', '操作'].forEach(value => { const th = node('th', '', value); th.scope = 'col'; heading.append(th); });
     head.append(heading); const body = node('tbody');
-    cf.records.forEach(record => {
+    records.forEach(record => {
       const row = node('tr'); const type = node('td'); type.append(node('span', 'dns-type-chip', record.type));
       const name = node('td'); name.append(node('span', 'dns-record-name', record.name));
       if (record.comment) name.append(node('small', 'dns-record-comment', record.comment));
@@ -819,6 +839,7 @@
     $('#cf-refresh').addEventListener('click', loadCloudflare);
     $('#cf-config-form').addEventListener('submit', saveCFConfiguration);
     $('#cf-zone-search').addEventListener('input', renderCFZones);
+    $('#cf-record-search').addEventListener('input', renderCFRecords);
     $('#cf-records-refresh').addEventListener('click', () => loadCFRecords());
     $('#cf-add-record').addEventListener('click', event => openDNSEditor(null, event.currentTarget));
     $('#dns-type').addEventListener('change', updateDNSEditor);
