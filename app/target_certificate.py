@@ -17,8 +17,11 @@ import urllib.request
 
 ROOT = Path("/root")
 STATE = ROOT / ".3xui-web-acme-once"
-CLIENT_URL = "https://raw.githubusercontent.com/acmesh-official/acme.sh/3.1.7/acme.sh"
+CLIENT_VERSION = "3.1.7"
+CLIENT_URL = f"https://raw.githubusercontent.com/acmesh-official/acme.sh/{CLIENT_VERSION}/acme.sh"
+CLIENT_API_URL = f"https://api.github.com/repos/acmesh-official/acme.sh/contents/acme.sh?ref={CLIENT_VERSION}"
 CLIENT_SHA256 = "35bf6b947478666be137f938f77c5089954f120798220e6fff390949c5ea5692"
+MAX_CLIENT_BYTES = 512 * 1024
 
 
 class CertificateError(Exception):
@@ -29,7 +32,7 @@ ERROR_MESSAGES = {
     "directory": "证书目录含有符号链接或非目录文件，请检查 /root/cert 及控制台专用 ACME 目录。",
     "target_files": "域名证书或私钥路径含有链接或特殊文件，请检查 /root/cert 下的目标文件。",
     "client_path": "控制台专用 ACME 客户端路径异常。",
-    "download": "目标服务器下载 acme.sh 失败，请检查至 raw.githubusercontent.com 的 HTTPS 连接。",
+    "download": "目标服务器下载 acme.sh 失败，请检查至 raw.githubusercontent.com 和 api.github.com 的 HTTPS 连接。",
     "digest": "acme.sh 的 SHA-256 与固定版本不符，已停止执行。",
     "invalid_pair": "证书校验失败，请检查有效期、域名、公私钥匹配及完整信任链。",
     "timeout": "证书操作超时，请检查目标服务器与 Let's Encrypt 的连接。",
@@ -117,14 +120,21 @@ def acme_client():
     client = STATE / "acme.sh"
     if client.is_symlink() or client.exists() and not client.is_file():
         raise CertificateError("client_path")
-    if client.exists() and client.stat().st_size <= 512 * 1024 and hashlib.sha256(client.read_bytes()).hexdigest() == CLIENT_SHA256:
+    if client.exists() and client.stat().st_size <= MAX_CLIENT_BYTES and hashlib.sha256(client.read_bytes()).hexdigest() == CLIENT_SHA256:
         return client
-    try:
-        with urllib.request.urlopen(CLIENT_URL, timeout=45) as response:
-            script = response.read(512 * 1024 + 1)
-    except (OSError, HTTPException) as exc:
-        raise CertificateError("download") from exc
-    if hashlib.sha256(script).hexdigest() != CLIENT_SHA256:
+    api_request = urllib.request.Request(CLIENT_API_URL, headers={
+        "Accept": "application/vnd.github.raw+json", "User-Agent": "3xui-web-provisioner",
+    })
+    for source in (CLIENT_URL, api_request):
+        try:
+            with urllib.request.urlopen(source, timeout=45) as response:
+                script = response.read(MAX_CLIENT_BYTES + 1)
+            break
+        except (OSError, HTTPException):
+            continue
+    else:
+        raise CertificateError("download")
+    if len(script) > MAX_CLIENT_BYTES or hashlib.sha256(script).hexdigest() != CLIENT_SHA256:
         raise CertificateError("digest")
     with tempfile.TemporaryDirectory(dir=STATE) as temporary:
         staged = Path(temporary) / "acme.sh"

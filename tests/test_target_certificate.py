@@ -58,6 +58,34 @@ def test_pinned_client_is_reused_only_after_digest_verification(root, monkeypatc
     fetch.return_value = io.BytesIO(b"invalid upstream response")
     with pytest.raises(target.CertificateError, match="digest"):
         target.acme_client()
+    assert fetch.call_count == 2
+    assert client.read_bytes() == b"unexpected content"
+
+
+def test_pinned_acme_client_uses_contents_api_when_raw_is_unreachable(root, monkeypatch):
+    target.STATE.mkdir()
+    script = b"verified fixture client"
+    monkeypatch.setattr(target, "CLIENT_SHA256", hashlib.sha256(script).hexdigest())
+    fetch = Mock(side_effect=[TimeoutError(), io.BytesIO(script)])
+    monkeypatch.setattr(target.urllib.request, "urlopen", fetch)
+
+    assert target.acme_client().read_bytes() == script
+    primary, fallback = fetch.call_args_list
+    assert primary.args == (target.CLIENT_URL,)
+    assert fallback.args[0].full_url == "https://api.github.com/repos/acmesh-official/acme.sh/contents/acme.sh?ref=3.1.7"
+    assert fallback.args[0].get_header("Accept") == "application/vnd.github.raw+json"
+    assert primary.kwargs == fallback.kwargs == {"timeout": 45}
+
+
+@pytest.mark.parametrize("reply,expected", [(b'{"content": "metadata"}', "digest"), (TimeoutError(), "download")])
+def test_acme_api_failure_does_not_install_client(root, monkeypatch, reply, expected):
+    target.STATE.mkdir()
+    response = io.BytesIO(reply) if isinstance(reply, bytes) else reply
+    monkeypatch.setattr(target.urllib.request, "urlopen", Mock(side_effect=[OSError(), response]))
+
+    with pytest.raises(target.CertificateError, match=expected):
+        target.acme_client()
+    assert not (target.STATE / "acme.sh").exists()
 
 
 @pytest.mark.parametrize("address,listener", [("192.0.2.2", "--listen-v4"), ("2001:db8::2", "--listen-v6")])

@@ -27,6 +27,7 @@ from typing import Awaitable, Callable
 import asyncssh
 import httpx
 
+from .installer import CONTENTS_API, INSTALLER_SHA256, RAW_MEDIA, pin_installer_downloads
 from .legacy_certificate import remove_legacy_renewal
 from .migration import backup_remote, import_remote_database, normalize_panel_path, rollback_remote
 from .public_dns import resolve_public_dns
@@ -44,10 +45,6 @@ class RemoteOptions:
     command_timeout: int = 900
 
 
-INSTALLER_SHA256 = {
-    "v2.9.4": "243e839e44d006644a87bbbc0a31b04fb51c8509ca841dc2dfbe1a37230de1bd",
-    "v3.4.2": "bd1e19b674526c3e1fb7944500fef81e1e049e5c1db2ae7bbfa9a15b05667a1b",
-}
 MAX_INSTALLER_BYTES = 256 * 1024
 CANCEL_GRACE_SECONDS = 2
 BBR_CONFIG = "/etc/sysctl.d/99-zzz-3xui-web-bbr.conf"
@@ -356,13 +353,21 @@ def _prepare_installer(source: bytes, version: str) -> tuple[bytes, str]:
     # official installation, skipping its interactive SSL menu (which defaults
     # to issuing an IP certificate). Replace that call with noninteractive
     # database initialization, then apply target settings ourselves.
-    text = text.replace(marker, '    "${xui_folder}/x-ui" migrate\n')
+    text = text.replace(marker, '    "${xui_folder}/x-ui" migrate || exit 85\n')
     start_marker = "            systemctl start x-ui\n"
     if text.count(start_marker) != 1:
         raise RemoteJobError("安装脚本启动步骤发生变化，无法保证配置前面板保持关闭。")
     text = text.replace(start_marker, "            : # start only after target settings and TLS are ready\n")
-    text = text.replace("https://raw.githubusercontent.com/MHSanaei/3x-ui/main/",
-                        f"https://raw.githubusercontent.com/MHSanaei/3x-ui/{version}/")
+    text = text.replace("            systemctl enable x-ui\n", "")
+    text = text.replace("            systemctl daemon-reload\n", "            systemctl daemon-reload || exit 84\n")
+    text = text.replace("\ninstall_base\n", "\ninstall_base || exit 81\n")
+    text = text.replace("    tar zxvf x-ui-linux-$(arch).tar.gz\n", '    tar zxf "$archive" || exit 86\n')
+    text = text.replace("    mv -f /usr/bin/x-ui-temp /usr/bin/x-ui\n    chmod +x /usr/bin/x-ui\n",
+                        "    mv -f /usr/bin/x-ui-temp /usr/bin/x-ui && chmod +x /usr/bin/x-ui || exit 87\n")
+    try:
+        text = pin_installer_downloads(text, version)
+    except ValueError as exc:
+        raise RemoteJobError("安装脚本下载步骤结构发生变化，已停止安装。") from exc
     return text.encode("utf-8"), digest
 
 
@@ -370,15 +375,24 @@ async def _download_installer(conn, version: str) -> bytes:
     """Fetch over the existing SSH connection, with limits on both endpoints."""
     if version not in INSTALLER_SHA256:
         raise RemoteJobError("指定版本不受支持，无法下载官方安装脚本。")
-    url = f"https://raw.githubusercontent.com/mhsanaei/3x-ui/{version}/install.sh"
+    url = f"{CONTENTS_API}/install.sh?ref={version}"
     code = f'''
-import base64, urllib.request
-request = urllib.request.Request({url!r}, headers={{'User-Agent': '3xui-web-provisioner'}})
-try:
-    with urllib.request.urlopen(request, timeout=45) as response:
-        source = response.read({MAX_INSTALLER_BYTES + 1})
-except Exception:
-    raise SystemExit('Unable to download official installer')
+import base64, http.client, time, urllib.error, urllib.request
+request = urllib.request.Request({url!r}, headers={{'User-Agent': '3xui-web-provisioner', 'Accept': {RAW_MEDIA!r}}})
+for attempt in range(3):
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            source = response.read({MAX_INSTALLER_BYTES + 1})
+        break
+    except urllib.error.HTTPError as error:
+        error.close()
+        if error.code not in (408, 429, 500, 502, 503, 504):
+            raise SystemExit('Unable to download official installer')
+    except (OSError, http.client.HTTPException):
+        pass
+    if attempt == 2:
+        raise SystemExit('Unable to download official installer')
+    time.sleep(attempt + 1)
 if len(source) > {MAX_INSTALLER_BYTES}:
     print('INSTALLER_TOO_LARGE', flush=True)
 else:
@@ -386,7 +400,7 @@ else:
 '''
     encoded = (await _run(
         conn, _python(code), timeout=60,
-        message="目标服务器无法下载官方安装脚本，请检查目标服务器访问 GitHub 的网络后重试。",
+        message="目标服务器无法下载官方安装脚本，请检查 GitHub Contents API 的连通性和请求限额后重试。",
     )).strip()
     if encoded == "INSTALLER_TOO_LARGE" or len(encoded) > ((MAX_INSTALLER_BYTES + 2) // 3) * 4:
         raise RemoteJobError("目标服务器下载的官方安装脚本体积异常，已停止。")
@@ -407,14 +421,35 @@ async def _install(conn, job: dict, options: RemoteOptions, emit) -> None:
     await emit("download", f"官方安装脚本下载与完整性检查已通过（SHA-256 {digest}）。")
     encoded = base64.b64encode(script).decode("ascii")
     folder = "/root/.3xui-web-tasks/" + job["id"]
+    script_path = shlex.quote(folder + "/install.sh")
     command = (
         "umask 077; mkdir -p " + shlex.quote(folder) + " && "
-        "printf %s " + shlex.quote(encoded) + " | base64 -d > " + shlex.quote(folder + "/install.sh")
+        "printf %s " + shlex.quote(encoded) + " | base64 -d > " + script_path
+        + " && { bash -n " + script_path + " || exit 80; }"
         + " && DEBIAN_FRONTEND=noninteractive XUI_NONINTERACTIVE=1 XUI_ENABLE_FAIL2BAN=false "
-        + "bash " + shlex.quote(folder + "/install.sh") + " " + shlex.quote(version) + " </dev/null"
+        + "bash " + script_path + " " + shlex.quote(version) + " </dev/null >/dev/null 2>&1"
     )
     await emit("install", f"正在安装 {version[1:]}：服务器将下载发布包、安装系统依赖并初始化数据库，此步骤可能需要数分钟。")
-    await _run(conn, command, options.command_timeout, "3x-ui 安装失败或超时；请检查服务器访问 GitHub 和软件源的网络。")
+    try:
+        await _run(conn, command, options.command_timeout, "3x-ui 安装中断，请检查目标服务器的 SSH 连接及安装目录。")
+    except RemoteJobError as exc:
+        cause = exc.__cause__
+        if isinstance(cause, asyncio.TimeoutError):
+            raise RemoteJobError("3x-ui 安装超时，请检查目标服务器访问软件源及 GitHub 发布包的速度。") from None
+        if isinstance(cause, asyncssh.ProcessError):
+            reason = {
+                80: "目标服务器上的安装脚本未通过 bash -n 语法检查。",
+                81: "安装系统依赖失败，请检查目标服务器的 APT 软件源及软件包管理器状态。",
+                82: "官方发布包下载或 SHA-256 校验失败，请检查目标服务器访问 GitHub Releases 和发布资源的网络。",
+                83: "管理脚本 x-ui.sh 下载或 SHA-256 校验失败，请检查 GitHub Contents API 的连通性和请求限额。",
+                84: "面板服务文件安装失败，请检查 GitHub Contents API 访问、服务目录权限及 systemd 状态。",
+                85: "面板数据库初始化失败，请检查目标服务器的磁盘空间与数据库目录权限。",
+                86: "发布包解压失败，请检查目标服务器的磁盘空间与安装目录权限。",
+                87: "无法安装管理脚本 /usr/bin/x-ui，请检查目标服务器的磁盘空间与 /usr/bin 目录权限。",
+            }.get(cause.exit_status)
+            if reason:
+                raise RemoteJobError(reason) from None
+        raise
     await emit("install", "官方安装步骤已结束，正在检查安装后的面板版本。")
     await _run(conn, "systemctl stop x-ui", message="无法停止新面板服务以安全配置。")
     version_output = await _run(conn, "/usr/local/x-ui/x-ui -v")

@@ -87,14 +87,18 @@ Docker 方式：
 
 ## 安装来源与业务边界
 
-支持固定官方标签，对应手动命令为：
+工作台的新装和迁移任务都让目标服务器通过 GitHub Contents API 下载所选标签的 `install.sh`、管理脚本和需要的服务文件。发布包通过官方 Releases 下载，直链失败时切换到对应的 Releases API 资源。文件按版本与架构校验 SHA-256，安装前运行 `bash -n`。
+
+如需在 Debian / Ubuntu 上手动安装，从本仓库根目录执行下面的命令。将第一行设为所需的 `v2.9.4` 或 `v3.4.2`，最后一步以 root 运行。手动安装保留官方交互菜单。
 
 ```bash
-VERSION=v2.9.4 && bash <(curl -Ls "https://raw.githubusercontent.com/mhsanaei/3x-ui/$VERSION/install.sh") $VERSION
-VERSION=v3.4.2 && bash <(curl -Ls "https://raw.githubusercontent.com/mhsanaei/3x-ui/$VERSION/install.sh") $VERSION
+VERSION=v2.9.4
+python3 app/installer.py "$VERSION" > "install-api-$VERSION.sh" &&
+  bash -n "install-api-$VERSION.sh" &&
+  bash "install-api-$VERSION.sh" "$VERSION"
 ```
 
-执行器让目标服务器下载固定标签的官方脚本，限制大小和超时，再检查固定 SHA-256。无人值守适配跳过安装后的交互配置并阻止配置前启动面板；脚本内容或结构不匹配时停止执行。
+工作台执行任务时跳过交互菜单，完成面板配置与证书绑定后才启动服务。安装失败时，执行日志会标出依赖安装、发布包下载、管理脚本下载、解压或数据库初始化等环节。
 
 首版仅支持默认 `/etc/x-ui/x-ui.db`、同版本迁移，不支持 PostgreSQL、自定义数据库目录、跨版本升级/降级、通配符或 DNS-01 证书。两版面板均绑定 `/root/cert/<域名>/fullchain.pem` 和 `privkey.pem`。迁移在重启前完成 HTTPS、服务与数据库检查，返回原端口和原路径组成的最终地址，再安排整机重启；不等待重启回连，也不将“已安排”表述为“重启后验收通过”。客户准备、迁移外部依赖与重试规则见 [使用说明](docs/USAGE.md)。
 

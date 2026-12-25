@@ -7,9 +7,13 @@ import io
 import json
 from pathlib import Path
 import shlex
+import shutil
 import sqlite3
+import subprocess
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+import urllib.error
 import urllib.request
 
 import asyncssh
@@ -153,21 +157,111 @@ def test_rotated_key_audit_failure_closes_authenticated_connection(tmp_path, mon
     connection.wait_closed.assert_awaited_once()
 
 
-def test_installer_is_fail_closed_and_does_not_start_unconfigured_panel(monkeypatch):
-    source = b"install_x-ui() {\n    config_after_install\n            systemctl start x-ui\n}\nhttps://raw.githubusercontent.com/MHSanaei/3x-ui/main/x-ui.sh\n"
-    monkeypatch.setitem(remote.INSTALLER_SHA256, "v2.9.4", hashlib.sha256(source).hexdigest())
-    output, digest = remote._prepare_installer(source, "v2.9.4")
+def installer_source(version):
+    curl_flags = "-4fLRo" if version == "v2.9.4" else "-fLRo"
+    base = "https://raw.githubusercontent.com/MHSanaei/3x-ui/main"
+    return f"""#!/bin/bash
+install_x_ui() {{
+    # Download resources
+    curl -fLo panel.tar.gz "https://github.com/MHSanaei/3x-ui/releases/download/${{tag_version}}/x-ui-linux-${{architecture}}.tar.gz"
+    curl {curl_flags} /usr/bin/x-ui-temp {base}/x-ui.sh
+        curl {curl_flags} /etc/init.d/x-ui {base}/x-ui.rc
+                    curl {curl_flags} ${{xui_service}}/x-ui.service {base}/x-ui.service.debian > /dev/null 2>&1
+                    curl {curl_flags} ${{xui_service}}/x-ui.service {base}/x-ui.service.arch > /dev/null 2>&1
+                    curl {curl_flags} ${{xui_service}}/x-ui.service {base}/x-ui.service.rhel > /dev/null 2>&1
+    config_after_install
+            systemctl start x-ui
+}}
+""".encode()
+
+
+@pytest.mark.parametrize("version", ["v2.9.4", "v3.4.2"])
+def test_installer_rewrites_each_dependency_and_preserves_unattended_setup(monkeypatch, version):
+    source = installer_source(version)
+    monkeypatch.setitem(remote.INSTALLER_SHA256, version, hashlib.sha256(source).hexdigest())
+    output, digest = remote._prepare_installer(source, version)
     assert b"    config_after_install\n" not in output
     assert b"systemctl start x-ui" not in output
     assert b'"${xui_folder}/x-ui" migrate' in output
-    assert b"/v2.9.4/x-ui.sh" in output
+    assert b"raw.githubusercontent.com" not in output
+    assert f"/releases/download/{version}/x-ui-linux-".encode() in output
+    assert b"/releases/assets/" in output and b"application/octet-stream" in output
+    for name in ("x-ui.sh", "x-ui.rc", "x-ui.service.debian", "x-ui.service.arch", "x-ui.service.rhel"):
+        url = f"https://api.github.com/repos/MHSanaei/3x-ui/contents/{name}?ref={version}"
+        assert url.lower().encode() in output.lower()
+    assert b"application/vnd.github.raw+json" in output
     assert digest == hashlib.sha256(source).hexdigest()
+
+
+def test_installer_rejects_unverified_source(monkeypatch):
+    source = installer_source("v2.9.4")
+    monkeypatch.setitem(remote.INSTALLER_SHA256, "v2.9.4", hashlib.sha256(source).hexdigest())
     with pytest.raises(remote.RemoteJobError, match="不一致"):
         remote._prepare_installer(source + b"# changed", "v2.9.4")
-    changed_structure = source.replace(b"    config_after_install\n", b"something_else\n")
-    monkeypatch.setitem(remote.INSTALLER_SHA256, "v2.9.4", hashlib.sha256(changed_structure).hexdigest())
-    with pytest.raises(remote.RemoteJobError, match="结构"):
-        remote._prepare_installer(changed_structure, "v2.9.4")
+
+
+@pytest.mark.parametrize("version", ["v2.9.4", "v3.4.2"])
+def test_rewritten_installer_passes_bash_syntax_check_without_execution(monkeypatch, version):
+    bash = shutil.which("bash")
+    if not bash:
+        pytest.skip("Bash is required to parse the target script")
+    source = installer_source(version)
+    monkeypatch.setitem(remote.INSTALLER_SHA256, version, hashlib.sha256(source).hexdigest())
+    script, _ = remote._prepare_installer(source, version)
+    subprocess.run([bash, "-n"], input=script, capture_output=True, check=True, timeout=15)
+
+
+def test_failed_helper_download_preserves_existing_file(tmp_path, monkeypatch):
+    bash = shutil.which("bash")
+    if not bash:
+        pytest.skip("Bash is required to exercise the target download helper")
+    source = installer_source("v3.4.2")
+    monkeypatch.setitem(remote.INSTALLER_SHA256, "v3.4.2", hashlib.sha256(source).hexdigest())
+    script, _ = remote._prepare_installer(source, "v3.4.2")
+    wanted = hashlib.sha256(b"expected file").hexdigest()
+    # The synthetic installer defines functions only. Invoke just its downloader,
+    # with an in-process curl stub and a destination inside the test directory.
+    harness = b"""
+curl() {
+    local header=
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -H) header="$2"; shift 2 ;;
+            -o) printf '%s' "$body" > "$2"; shift 2 ;;
+            *) shift ;;
+        esac
+    done
+    [[ "$header" == "Accept: application/vnd.github.raw+json" ]]
+}
+body="unexpected body"
+fetch_xui_file https://example.invalid/file managed-file "$1" application/vnd.github.raw+json && exit 1
+[[ $(cat managed-file) == "prior file" ]] || exit 2
+body="expected file"
+fetch_xui_file https://example.invalid/file managed-file "$1" application/vnd.github.raw+json
+"""
+    destination = tmp_path / "managed-file"
+    destination.write_bytes(b"prior file")
+    subprocess.run([bash, "-s", "--", wanted], cwd=tmp_path, input=script + harness,
+                   capture_output=True, check=True, timeout=15)
+    assert destination.read_bytes() == b"expected file"
+    assert list(tmp_path.iterdir()) == [destination]
+
+
+@pytest.mark.parametrize("marker", [b"    config_after_install\n", b"            systemctl start x-ui\n"])
+@pytest.mark.parametrize("copies", [0, 2])
+def test_installer_requires_single_unattended_setup_and_start_markers(monkeypatch, marker, copies):
+    source = installer_source("v3.4.2").replace(marker, marker * copies)
+    monkeypatch.setitem(remote.INSTALLER_SHA256, "v3.4.2", hashlib.sha256(source).hexdigest())
+    with pytest.raises(remote.RemoteJobError):
+        remote._prepare_installer(source, "v3.4.2")
+
+
+@pytest.mark.parametrize("marker", [b"# Download resources", b"/usr/bin/x-ui-temp", b"/x-ui.service.arch "])
+def test_installer_rejects_unrecognized_download_structure(monkeypatch, marker):
+    source = installer_source("v2.9.4").replace(marker, b"changed")
+    monkeypatch.setitem(remote.INSTALLER_SHA256, "v2.9.4", hashlib.sha256(source).hexdigest())
+    with pytest.raises(remote.RemoteJobError, match="下载步骤结构"):
+        remote._prepare_installer(source, "v2.9.4")
 
 
 def test_dns_rejects_extra_and_private_addresses(tmp_path, monkeypatch):
@@ -620,7 +714,7 @@ def test_failed_dns_check_never_emits_passed_or_attempts_ssh(tmp_path, monkeypat
 
 
 def test_installer_logs_download_and_version_boundaries_without_shell_output(tmp_path, monkeypatch):
-    source = b"install_x_ui() {\n    config_after_install\n            systemctl start x-ui\n}\n"
+    source = installer_source("v2.9.4")
     monkeypatch.setitem(remote.INSTALLER_SHA256, "v2.9.4", hashlib.sha256(source).hexdigest())
     events = []
 
@@ -638,6 +732,9 @@ def test_installer_logs_download_and_version_boundaries_without_shell_output(tmp
             return base64.b64encode(source).decode()
         if "bash " in command:
             assert events[-1][0] == "install" and "正在安装" in events[-1][1]
+            path = "/root/.3xui-web-tasks/task_123/install.sh"
+            assert command.index(f"bash -n {path}") < command.index(f"bash {path} v2.9.4 </dev/null")
+            assert "DEBIAN_FRONTEND=noninteractive" in command and "XUI_NONINTERACTIVE=1" in command
             return "private-installer-password"
         return "2.9.4\nprivate-installer-password" if command.endswith("x-ui -v") else ""
 
@@ -662,7 +759,46 @@ def test_installer_download_timeout_identifies_target_and_stops_before_install(t
     assert "bash " not in call.args[0]
 
 
-def test_target_installer_download_reads_only_size_limit_plus_one(monkeypatch):
+@pytest.mark.parametrize("exit_status,category", [
+    (80, "语法"),
+    (81, "依赖"),
+    (82, "发布包"),
+    (83, "x-ui.sh"),
+    (84, "服务"),
+    (85, "数据库"),
+    (86, "解压"),
+    (87, "管理脚本"),
+    (1, "安装中断"),
+])
+def test_installer_exit_identifies_failed_step_without_echoing_output(tmp_path, monkeypatch, exit_status, category):
+    version = "v3.4.2"
+    source = installer_source(version)
+    monkeypatch.setitem(remote.INSTALLER_SHA256, version, hashlib.sha256(source).hexdigest())
+    monkeypatch.setattr(remote, "_download_installer", AsyncMock(return_value=source))
+    private_output = "private-installer-output-for-test"
+    failure = asyncssh.ProcessError({}, None, None, exit_status, None, exit_status, private_output, private_output)
+    conn = SimpleNamespace(run=AsyncMock(side_effect=failure))
+    emit = AsyncMock()
+    with pytest.raises(remote.RemoteJobError) as error:
+        asyncio.run(remote._install(conn, job(version=version), options(tmp_path), emit))
+    assert category in str(error.value)
+    assert private_output not in str(error.value) + str(emit.await_args_list)
+    conn.run.assert_awaited_once()
+
+
+async def run_download_code(conn, command, **kwargs):
+    code = shlex.split(command)[2]
+    output = io.StringIO()
+    with redirect_stdout(output):
+        try:
+            exec(compile(code, "target-installer-download", "exec"), {})
+        except SystemExit as exc:
+            raise remote.RemoteJobError(kwargs["message"]) from exc
+    return output.getvalue()
+
+
+@pytest.mark.parametrize("version", ["v2.9.4", "v3.4.2"])
+def test_target_installer_download_reads_only_size_limit_plus_one(monkeypatch, version):
     read_sizes = []
 
     class OversizedResponse:
@@ -677,23 +813,42 @@ def test_target_installer_download_reads_only_size_limit_plus_one(monkeypatch):
             return b"x" * size
 
     def urlopen(request, timeout):
-        assert request.full_url == "https://raw.githubusercontent.com/mhsanaei/3x-ui/v2.9.4/install.sh"
-        assert timeout == 45
+        assert request.full_url.lower() == f"https://api.github.com/repos/mhsanaei/3x-ui/contents/install.sh?ref={version}"
+        assert request.get_header("Accept") == "application/vnd.github.raw+json"
+        assert request.get_header("User-agent")
+        assert 0 < timeout <= 45
         return OversizedResponse()
 
-    async def run(conn, command, **kwargs):
-        code = shlex.split(command)[2]
-        compile(code, "target-installer-download", "exec")
-        output = io.StringIO()
-        with redirect_stdout(output):
-            exec(code, {})
-        return output.getvalue()
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(remote, "_run", run_download_code)
+    with pytest.raises(remote.RemoteJobError, match="体积异常"):
+        asyncio.run(remote._download_installer(object(), version))
+    assert read_sizes == [remote.MAX_INSTALLER_BYTES + 1]
+
+
+@pytest.mark.parametrize("statuses", [(503, 503, 200), (503, 503, 503), (404,)])
+def test_target_installer_download_retries_transient_errors_only(monkeypatch, statuses):
+    requested, sleeps = [], []
+    private_body = "private error body"
+
+    def urlopen(request, timeout):
+        requested.append(request.full_url)
+        status = statuses[len(requested) - 1]
+        if status == 200:
+            return io.BytesIO(b"synthetic installer")
+        raise urllib.error.HTTPError(request.full_url, status, private_body, {}, None)
 
     monkeypatch.setattr(urllib.request, "urlopen", urlopen)
-    monkeypatch.setattr(remote, "_run", run)
-    with pytest.raises(remote.RemoteJobError, match="体积异常"):
-        asyncio.run(remote._download_installer(object(), "v2.9.4"))
-    assert read_sizes == [remote.MAX_INSTALLER_BYTES + 1]
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+    monkeypatch.setattr(remote, "_run", run_download_code)
+    if statuses[-1] == 200:
+        assert asyncio.run(remote._download_installer(object(), "v3.4.2")) == b"synthetic installer"
+    else:
+        with pytest.raises(remote.RemoteJobError) as error:
+            asyncio.run(remote._download_installer(object(), "v3.4.2"))
+        assert private_body not in str(error.value)
+    assert len(requested) == len(statuses) and len(set(requested)) == 1
+    assert len(sleeps) == len(statuses) - 1
 
 
 def test_installer_download_hash_change_prevents_execution(tmp_path):
